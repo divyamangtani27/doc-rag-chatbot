@@ -1,0 +1,20 @@
+# Web UI
+streamlit>=1.40.0
+
+# Gemini API (official Google GenAI SDK)
+google-genai>=1.0.0
+
+# Document parsers (PDF, PowerPoint, Word)
+pypdf>=5.0.0
+python-pptx>=1.0.0
+python-docx>=1.1.0
+
+# Local embeddings + vector similarity search
+sentence-transformers>=3.0.0
+faiss-cpu>=1.8.0
+
+# Environment variables
+python-dotenv>=1.0.0
+
+# Automated testing
+pytest>=8.0.0

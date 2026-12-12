@@ -1,0 +1,19 @@
+# Environment variables (never commit real API keys!)
+.env
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Byte-compiled / cache files
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local model / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
