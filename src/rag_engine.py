@@ -1,4 +1,4 @@
-"""RAG engine: two-layer relevance gate, evidence extraction, and Gemini fallback.
+"""RAG engine: two-layer relevance gate, evidence extraction, and reliable Gemini calls.
 
 Flow:
 1. Search the FAISS VectorStore for the closest document chunks.
@@ -6,24 +6,30 @@ Flow:
    `RELEVANCE_THRESHOLD`, skip document answering and use Gemini fallback.
 3. Layer 2 (LLM Grounding Guard): Ask Gemini to answer strictly from the
    retrieved chunks as JSON containing `found`, `answer`, and verbatim
-   `evidence` quotes. If `found` is false, switch cleanly to Gemini fallback.
-4. Never mix the two: document answers return "From your documents" + sources +
-   evidence sentences; fallback answers return "Not found in your documents.
-   This answer comes from Gemini." with empty sources and evidence.
+   `evidence` quotes. If `found` is false (or JSON is malformed), switch
+   cleanly to Gemini fallback.
+4. Reliability: `GeminiClient` uses a 40s per-request timeout and 90s total wait
+   cap. On timeout or 5xx ServerError, it retries the main model once and then
+   tries `GEMINI_FALLBACK_MODEL` before raising a friendly error with HTTP status.
 """
 
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import re
-from typing import Protocol
+import time
+from typing import Callable, Protocol
 
 from dotenv import load_dotenv
 
 from src.config import (
+    GEMINI_FALLBACK_MODEL,
     GEMINI_MODEL_NAME,
+    GEMINI_THINKING_LEVEL,
     GEMINI_TIMEOUT_SECONDS,
+    GEMINI_TOTAL_WAIT_SECONDS,
     NOT_IN_DOCS_TOKEN,
     RELEVANCE_THRESHOLD,
     TOP_K_RESULTS,
@@ -33,10 +39,15 @@ from src.vector_store import SearchResult, VectorStore
 FROM_DOCS_LABEL = "From your documents"
 FALLBACK_LABEL = "Not found in your documents. This answer comes from Gemini."
 _PLACEHOLDER_KEY = "your_gemini_api_key_here"
+StatusCallback = Callable[[str], None]
 
 
 class RagError(Exception):
     """Base error for failures in the RAG / Gemini pipeline."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class MissingApiKeyError(RagError):
@@ -51,6 +62,10 @@ class RequestTimeoutError(RagError):
     """Raised when a Gemini API request times out."""
 
 
+class ServerError(RagError):
+    """Raised when the Gemini API returns a 5xx server error."""
+
+
 class GeminiApiError(RagError):
     """Raised on unexpected Gemini API failures without exposing secrets."""
 
@@ -58,7 +73,11 @@ class GeminiApiError(RagError):
 class LLMClient(Protocol):
     """Minimal interface for text generation so tests can pass a fake client."""
 
-    def generate(self, prompt: str) -> str:
+    def generate(
+        self,
+        prompt: str,
+        status_callback: StatusCallback | None = None,
+    ) -> str:
         """Send `prompt` to an LLM and return its raw text response."""
 
 
@@ -106,8 +125,7 @@ def load_gemini_api_key(dotenv_path: Path | str | None = None) -> str:
 
     if not api_key or api_key == _PLACEHOLDER_KEY:
         raise MissingApiKeyError(
-            "GEMINI_API_KEY is missing. Add your free key to the .env file "
-            "(copy .env.example to .env) and restart."
+            "GEMINI_API_KEY is missing. Add your free key to .env or paste it in the sidebar."
         )
     return api_key
 
@@ -119,62 +137,127 @@ def redact_secrets(text: str) -> str:
     return redacted
 
 
+def _extract_status_code(exc: Exception) -> int | None:
+    """Extract an HTTP 4xx/5xx status code from SDK exceptions or error text."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and 400 <= code < 600:
+        return code
+
+    match = re.search(r"\b([45]\d{2})\b", str(exc))
+    return int(match.group(1)) if match else None
+
+
 def _classify_api_error(exc: Exception) -> RagError:
-    """Map raw SDK exceptions to friendly errors without leaking any API key."""
+    """Map raw SDK exceptions to friendly errors with HTTP status and zero secrets."""
     exc_type = type(exc).__name__.lower()
     message = str(exc).lower()
+    status_code = _extract_status_code(exc)
+    code_note = f" (HTTP {status_code})" if status_code is not None else ""
 
-    if isinstance(exc, TimeoutError) or any(
-        token in exc_type or token in message
-        for token in ("timeout", "timed out", "deadline")
+    if (
+        isinstance(exc, TimeoutError)
+        or status_code == 504
+        or any(token in exc_type or token in message for token in ("timeout", "timed out", "deadline"))
     ):
         return RequestTimeoutError(
-            "Gemini request timed out. Please check your network connection and try again."
+            f"Gemini request timed out{code_note}. Please try again.",
+            status_code=status_code,
         )
-    if any(token in message for token in ("429", "rate limit", "resource_exhausted", "quota")):
+    if status_code == 429 or any(
+        token in message for token in ("rate limit", "resource_exhausted", "quota")
+    ):
+        resolved_code = status_code or 429
         return RateLimitError(
-            "Gemini free-tier rate limit reached. Please wait a minute and try again."
+            f"Gemini free-tier rate limit reached (HTTP {resolved_code}). Please wait a minute and try again.",
+            status_code=resolved_code,
         )
-    if any(token in message for token in ("401", "403", "api key", "unauthenticated", "permission")):
+    if (status_code is not None and 500 <= status_code < 600) or any(
+        token in exc_type or token in message
+        for token in ("servererror", "unavailable", "internal", "service unavailable")
+    ):
+        return ServerError(
+            f"Gemini server error{code_note}. Please try again in a moment.",
+            status_code=status_code,
+        )
+    if status_code in (401, 403) or any(
+        token in message for token in ("api key", "unauthenticated", "permission")
+    ):
         return GeminiApiError(
-            "Gemini rejected the API key. Check GEMINI_API_KEY in your .env file."
+            f"Gemini rejected the API key{code_note}. Check GEMINI_API_KEY in .env or the sidebar.",
+            status_code=status_code,
         )
-    return GeminiApiError("Could not get a response from Gemini right now. Please try again.")
+    return GeminiApiError(
+        f"Could not get a response from Gemini right now{code_note}. Please try again.",
+        status_code=status_code,
+    )
 
 
 class GeminiClient:
-    """Real Gemini API wrapper using the official google-genai SDK."""
+    """Reliable Gemini API wrapper with timeout, retry, fallback model, and thinking config."""
 
     def __init__(
         self,
         api_key: str | None = None,
         model_name: str = GEMINI_MODEL_NAME,
+        fallback_model: str | None = GEMINI_FALLBACK_MODEL,
         timeout_seconds: int = GEMINI_TIMEOUT_SECONDS,
+        total_wait_seconds: int = GEMINI_TOTAL_WAIT_SECONDS,
+        thinking_level: str = GEMINI_THINKING_LEVEL,
+        time_fn: Callable[[], float] = time.monotonic,
+        sdk_client=None,
     ) -> None:
         self._api_key = api_key if api_key is not None else load_gemini_api_key()
         self.model_name = model_name
+        self.fallback_model = fallback_model
         self.timeout_seconds = timeout_seconds
+        self.total_wait_seconds = total_wait_seconds
+        self.thinking_level = thinking_level
+        self._time_fn = time_fn
+        self._sdk_client = sdk_client
         self._client = None
 
-    def _get_client(self):
-        if self._client is None:
-            from google import genai
-            from google.genai import types
+    def _build_sdk_client(self, timeout_ms: int):
+        from google import genai
+        from google.genai import types
 
-            # google-genai HttpOptions.timeout expects milliseconds.
-            self._client = genai.Client(
-                api_key=self._api_key,
-                http_options=types.HttpOptions(timeout=self.timeout_seconds * 1000),
-            )
+        return genai.Client(
+            api_key=self._api_key,
+            http_options=types.HttpOptions(timeout=timeout_ms),
+        )
+
+    def _get_client(self, timeout_seconds: float | None = None):
+        if self._sdk_client is not None:
+            return self._sdk_client
+
+        effective_seconds = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        timeout_ms = max(1000, int(math.ceil(effective_seconds * 1000)))
+
+        if self._client is None:
+            self._client = self._build_sdk_client(timeout_ms)
+            return self._client
+
+        # Use a shorter-timeout client only when capped by the total wait budget.
+        if timeout_seconds is not None and effective_seconds < self.timeout_seconds:
+            return self._build_sdk_client(timeout_ms)
         return self._client
 
-    def generate(self, prompt: str) -> str:
-        """Generate a text completion from Gemini with friendly error handling."""
+    def _build_generate_config(self):
+        from google.genai import types
+
+        return types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level=self.thinking_level)
+        )
+
+    def _call_model(self, model_name: str, prompt: str, remaining_seconds: float) -> str:
+        """Execute one Gemini request and return stripped answer text."""
+        per_call_timeout = min(float(self.timeout_seconds), remaining_seconds)
         try:
-            client = self._get_client()
+            client = self._get_client(timeout_seconds=per_call_timeout)
+            config = self._build_generate_config()
             response = client.models.generate_content(
-                model=self.model_name,
+                model=model_name,
                 contents=prompt,
+                config=config,
             )
         except RagError:
             raise
@@ -185,6 +268,52 @@ class GeminiClient:
         if not text:
             raise GeminiApiError("Gemini returned an empty response. Please try again.")
         return text
+
+    def generate(
+        self,
+        prompt: str,
+        status_callback: StatusCallback | None = None,
+    ) -> str:
+        """Call the main model, retrying once and then trying `fallback_model` on 5xx/timeout."""
+        attempts: list[tuple[str, str | None]] = [
+            (self.model_name, None),
+            (
+                self.model_name,
+                f"{self.model_name} timed out or hit a server error — retrying once...",
+            ),
+        ]
+        if self.fallback_model and self.fallback_model != self.model_name:
+            attempts.append(
+                (
+                    self.fallback_model,
+                    f"Retrying with fallback model {self.fallback_model}...",
+                )
+            )
+
+        start_time = self._time_fn()
+        last_error: RagError | None = None
+
+        for model_name, status_message in attempts:
+            elapsed = self._time_fn() - start_time
+            remaining = float(self.total_wait_seconds) - elapsed
+            if last_error is not None and remaining <= 0:
+                break
+
+            if status_message and status_callback is not None:
+                status_callback(status_message)
+
+            try:
+                return self._call_model(
+                    model_name,
+                    prompt,
+                    remaining_seconds=max(1.0, remaining),
+                )
+            except (RequestTimeoutError, ServerError) as exc:
+                last_error = exc
+                continue
+
+        assert last_error is not None
+        raise last_error
 
 
 def _build_grounded_prompt(question: str, results: list[SearchResult]) -> str:
@@ -207,7 +336,7 @@ def _build_grounded_prompt(question: str, results: list[SearchResult]) -> str:
         '   - "found": true\n'
         '   - "answer": clear, concise answer grounded strictly in the excerpts\n'
         '   - "evidence": a list of objects {"excerpt_number": <int>, "quote": "<exact verbatim sentence or phrase copied from that excerpt>"}\n'
-        "4. Return valid JSON ONLY, with no extra commentary.\n\n"
+        "4. Return valid JSON ONLY, with no extra commentary or markdown.\n\n"
         f"Excerpts:\n{excerpts_text}\n\n"
         f"Question: {question}"
     )
@@ -224,27 +353,56 @@ def _build_fallback_prompt(question: str) -> str:
 def _strip_json_fences(raw_text: str) -> str:
     """Remove optional ```json ... ``` fences around an LLM JSON response."""
     cleaned = raw_text.strip()
-    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    fence_match = re.match(
+        r"^```(?:json)?\s*(.*?)\s*```$",
+        cleaned,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
     if fence_match:
         return fence_match.group(1).strip()
     return cleaned
 
 
+def _parse_json_lenient(raw_text: str) -> dict | None:
+    """Parse JSON safely, tolerating fenced output or surrounding prose."""
+    stripped = _strip_json_fences(raw_text)
+    if not stripped or stripped == NOT_IN_DOCS_TOKEN:
+        return None
+
+    for candidate in (stripped,):
+        try:
+            parsed = json.loads(candidate)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            pass
+
+    brace_match = re.search(r"\{.*\}", stripped, flags=re.DOTALL)
+    if brace_match:
+        try:
+            parsed = json.loads(brace_match.group(0))
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
 def _find_exact_quote_in_chunk(quote: str, chunk_text: str) -> str | None:
-    """Verify `quote` exists in `chunk_text` (exact or whitespace-normalized match)."""
+    """Verify `quote` exists in `chunk_text` (exact, whitespace, or case-insensitive match)."""
     clean_quote = quote.strip()
     if not clean_quote:
         return None
     if clean_quote in chunk_text:
         return clean_quote
 
-    # Fall back to whitespace-insensitive regex so minor line-wrap differences still match.
     tokens = clean_quote.split()
     if not tokens:
         return None
     pattern = r"\s+".join(re.escape(token) for token in tokens)
-    match = re.search(pattern, chunk_text)
-    return match.group(0) if match else None
+    for flags in (0, re.IGNORECASE):
+        match = re.search(pattern, chunk_text, flags=flags)
+        if match:
+            return match.group(0)
+    return None
 
 
 def _extract_verified_evidence(
@@ -301,18 +459,8 @@ def _parse_grounded_output(
     results: list[SearchResult],
 ) -> tuple[bool, str, list[EvidenceItem]]:
     """Parse Layer-2 JSON output into `(found, answer, verified_evidence)`."""
-    stripped = _strip_json_fences(raw_output)
-    if not stripped or stripped == NOT_IN_DOCS_TOKEN:
-        return False, "", []
-
-    try:
-        payload = json.loads(stripped)
-    except json.JSONDecodeError:
-        if NOT_IN_DOCS_TOKEN in stripped:
-            return False, "", []
-        return False, "", []
-
-    if not isinstance(payload, dict) or not payload.get("found"):
+    payload = _parse_json_lenient(raw_output)
+    if payload is None or not payload.get("found"):
         return False, "", []
 
     answer = str(payload.get("answer", "")).strip()
@@ -323,7 +471,10 @@ def _parse_grounded_output(
     return True, answer, evidence
 
 
-def _build_sources(results: list[SearchResult], evidence: list[EvidenceItem]) -> list[SourceCitation]:
+def _build_sources(
+    results: list[SearchResult],
+    evidence: list[EvidenceItem],
+) -> list[SourceCitation]:
     """Build deduplicated source citations, prioritizing chunks with matched evidence."""
     evidence_chunk_ids = {item.chunk_id for item in evidence}
     ordered_results = (
@@ -370,7 +521,25 @@ class RagEngine:
             self.llm_client = GeminiClient()
         return self.llm_client
 
-    def answer_question(self, question: str) -> RagResponse:
+    def _call_llm(
+        self,
+        llm: LLMClient,
+        prompt: str,
+        status_callback: StatusCallback | None,
+    ) -> str:
+        if status_callback is None:
+            return llm.generate(prompt)
+        try:
+            return llm.generate(prompt, status_callback=status_callback)
+        except TypeError:
+            # Support minimal fake test clients whose generate(prompt) takes 1 argument.
+            return llm.generate(prompt)
+
+    def answer_question(
+        self,
+        question: str,
+        status_callback: StatusCallback | None = None,
+    ) -> RagResponse:
         """Answer `question` using uploaded docs when relevant, else Gemini fallback."""
         cleaned_question = question.strip()
         if not cleaned_question:
@@ -382,7 +551,11 @@ class RagEngine:
 
         # Layer 1 (Math Gate): low similarity -> skip grounded call and use Gemini fallback.
         if results and top_score >= self.relevance_threshold:
-            grounded_raw = llm.generate(_build_grounded_prompt(cleaned_question, results))
+            grounded_raw = self._call_llm(
+                llm,
+                _build_grounded_prompt(cleaned_question, results),
+                status_callback,
+            )
             found, answer, evidence = _parse_grounded_output(grounded_raw, results)
             if found:
                 return RagResponse(
@@ -396,7 +569,11 @@ class RagEngine:
                 )
 
         # Layer 1 failed OR Layer 2 abstained -> clean Gemini fallback (zero fake citations).
-        fallback_answer = llm.generate(_build_fallback_prompt(cleaned_question))
+        fallback_answer = self._call_llm(
+            llm,
+            _build_fallback_prompt(cleaned_question),
+            status_callback,
+        )
         return RagResponse(
             answer=fallback_answer,
             from_documents=False,
