@@ -21,7 +21,13 @@ from typing import Protocol
 
 from dotenv import load_dotenv
 
-from src.config import GEMINI_MODEL_NAME, NOT_IN_DOCS_TOKEN, RELEVANCE_THRESHOLD, TOP_K_RESULTS
+from src.config import (
+    GEMINI_MODEL_NAME,
+    GEMINI_TIMEOUT_SECONDS,
+    NOT_IN_DOCS_TOKEN,
+    RELEVANCE_THRESHOLD,
+    TOP_K_RESULTS,
+)
 from src.vector_store import SearchResult, VectorStore
 
 FROM_DOCS_LABEL = "From your documents"
@@ -39,6 +45,10 @@ class MissingApiKeyError(RagError):
 
 class RateLimitError(RagError):
     """Raised when the Gemini API free-tier rate limit is exceeded."""
+
+
+class RequestTimeoutError(RagError):
+    """Raised when a Gemini API request times out."""
 
 
 class GeminiApiError(RagError):
@@ -102,9 +112,25 @@ def load_gemini_api_key(dotenv_path: Path | str | None = None) -> str:
     return api_key
 
 
+def redact_secrets(text: str) -> str:
+    """Mask API key-like tokens or key query parameters in error messages."""
+    redacted = re.sub(r"AIza[0-9A-Za-z_-]{10,}", "[REDACTED_KEY]", text)
+    redacted = re.sub(r"(?i)(key=)[^&\s]+", r"\1[REDACTED_KEY]", redacted)
+    return redacted
+
+
 def _classify_api_error(exc: Exception) -> RagError:
     """Map raw SDK exceptions to friendly errors without leaking any API key."""
+    exc_type = type(exc).__name__.lower()
     message = str(exc).lower()
+
+    if isinstance(exc, TimeoutError) or any(
+        token in exc_type or token in message
+        for token in ("timeout", "timed out", "deadline")
+    ):
+        return RequestTimeoutError(
+            "Gemini request timed out. Please check your network connection and try again."
+        )
     if any(token in message for token in ("429", "rate limit", "resource_exhausted", "quota")):
         return RateLimitError(
             "Gemini free-tier rate limit reached. Please wait a minute and try again."
@@ -123,16 +149,23 @@ class GeminiClient:
         self,
         api_key: str | None = None,
         model_name: str = GEMINI_MODEL_NAME,
+        timeout_seconds: int = GEMINI_TIMEOUT_SECONDS,
     ) -> None:
         self._api_key = api_key if api_key is not None else load_gemini_api_key()
         self.model_name = model_name
+        self.timeout_seconds = timeout_seconds
         self._client = None
 
     def _get_client(self):
         if self._client is None:
             from google import genai
+            from google.genai import types
 
-            self._client = genai.Client(api_key=self._api_key)
+            # google-genai HttpOptions.timeout expects milliseconds.
+            self._client = genai.Client(
+                api_key=self._api_key,
+                http_options=types.HttpOptions(timeout=self.timeout_seconds * 1000),
+            )
         return self._client
 
     def generate(self, prompt: str) -> str:

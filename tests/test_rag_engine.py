@@ -16,8 +16,10 @@ from src.rag_engine import (
     MissingApiKeyError,
     RagEngine,
     RateLimitError,
+    RequestTimeoutError,
     _classify_api_error,
     load_gemini_api_key,
+    redact_secrets,
 )
 from src.vector_store import VectorStore
 
@@ -198,3 +200,20 @@ def test_gemini_client_handles_empty_sdk_response_safely() -> None:
 
     with pytest.raises(GeminiApiError, match="empty response"):
         client.generate("hello")
+
+
+def test_gemini_client_handles_timeout_and_configures_20s_timeout() -> None:
+    class TimedOutModels:
+        def generate_content(self, model: str, contents: str):
+            raise TimeoutError("Request timed out while contacting key=AIzaFakeSecretKey77777")
+
+    client = GeminiClient(api_key="dummy-test-key")
+    assert client.timeout_seconds == 20
+    assert client._get_client()._api_client._http_options.timeout == 20_000
+
+    client._client = type("FakeSdk", (), {"models": TimedOutModels()})()
+    with pytest.raises(RequestTimeoutError, match="timed out") as exc_info:
+        client.generate("hello")
+
+    assert "AIzaFakeSecretKey77777" not in str(exc_info.value)
+    assert redact_secrets("failed for key=AIzaFakeSecretKey77777") == "failed for key=[REDACTED_KEY]"
