@@ -14,8 +14,8 @@ EMBEDDING_MODEL_NAME: str = "all-MiniLM-L6-v2"
 TOP_K_RESULTS: int = 4
 RELEVANCE_THRESHOLD: float = 0.35
 
-# Gemini model settings
-GEMINI_MODEL_NAME: str = "gemini-2.5-flash"
+# Gemini model settings (current free-tier Flash model verified on ai.google.dev)
+GEMINI_MODEL_NAME: str = "gemini-3.8-flash"
 
 # Special token used by the grounded prompt to signal "answer not in docs"
 NOT_IN_DOCS_TOKEN: str = "NOT_IN_DOCS"
