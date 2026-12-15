@@ -15,7 +15,7 @@ TOP_K_RESULTS: int = 4
 RELEVANCE_THRESHOLD: float = 0.35
 
 # Gemini model settings (current free-tier Flash model verified on ai.google.dev)
-GEMINI_MODEL_NAME: str = "gemini-3.8-flash"
+GEMINI_MODEL_NAME: str = "gemini-3.5-flash-lite"
 GEMINI_TIMEOUT_SECONDS: int = 20
 
 # Special token used by the grounded prompt to signal "answer not in docs"
