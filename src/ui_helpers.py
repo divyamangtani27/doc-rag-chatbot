@@ -4,12 +4,27 @@ from dataclasses import dataclass
 import html
 from pathlib import Path
 import re
+from typing import Callable
 
 from src.chunker import chunk_documents
 from src.config import MAX_FILES
-from src.loaders import load_multiple_documents
+from src.loaders import DocumentLoadError, DocumentUnit, load_document
 from src.rag_engine import MissingApiKeyError, RagResponse, load_gemini_api_key
 from src.vector_store import Embedder, VectorStore
+
+ProgressCallback = Callable[[float, str], None]
+
+EXAMPLE_QUESTIONS: tuple[str, ...] = (
+    "What are the main takeaways in these documents?",
+    "What specific numbers, dates, or methods are mentioned?",
+    "How is the main topic explained in the slides or notes?",
+)
+
+NOT_FOUND_MESSAGE = "I couldn't find this in your uploaded documents."
+SUMMARY_REDIRECT_MESSAGE = (
+    "Document summaries are coming soon in the **Summary** tab! "
+    "For now, please ask a specific question about your uploaded documents."
+)
 
 
 @dataclass(frozen=True)
@@ -43,6 +58,11 @@ def resolve_session_api_key(
     return load_gemini_api_key(dotenv_path=dotenv_path)
 
 
+def is_summary_request(question: str) -> bool:
+    """Return True if the user asks to summarize the uploaded document(s)."""
+    return bool(re.search(r"\b(summarize|summarise|summary)\b", question, flags=re.IGNORECASE))
+
+
 def validate_upload_batch(
     uploaded_files: list,
     max_files: int = MAX_FILES,
@@ -70,20 +90,80 @@ def validate_upload_batch(
 def index_uploaded_files(
     file_pairs: list[tuple[str, bytes]],
     embedder: Embedder,
+    progress_callback: ProgressCallback | None = None,
 ) -> tuple[VectorStore | None, list[str], list[str], int]:
-    """Extract, chunk, and index uploaded files into a fresh FAISS VectorStore."""
-    units, errors = load_multiple_documents(file_pairs)
-    if not units:
+    """Extract, chunk, and index uploaded files with optional progress updates."""
+    total = len(file_pairs)
+    all_units: list[DocumentUnit] = []
+    errors: list[str] = []
+
+    for idx, (filename, file_bytes) in enumerate(file_pairs, start=1):
+        if progress_callback is not None:
+            pct = 0.05 + 0.50 * ((idx - 1) / max(total, 1))
+            progress_callback(pct, f"Reading file {idx} of {total}: {filename}...")
+        try:
+            all_units.extend(load_document(filename, file_bytes))
+        except DocumentLoadError as exc:
+            errors.append(str(exc))
+
+    if not all_units:
         return None, [], errors, 0
 
-    chunks = chunk_documents(units)
+    if progress_callback is not None:
+        progress_callback(0.65, "Splitting into chunks...")
+    chunks = chunk_documents(all_units)
     if not chunks:
         return None, [], errors + ["No searchable text chunks were produced."], 0
 
+    if progress_callback is not None:
+        progress_callback(0.85, "Building search index...")
     store = VectorStore(embedder=embedder)
     chunk_count = store.build_index(chunks)
-    indexed_files = list(dict.fromkeys(unit.source_file for unit in units))
+    indexed_files = list(dict.fromkeys(unit.source_file for unit in all_units))
+
+    if progress_callback is not None:
+        progress_callback(
+            1.0,
+            f"Ready: {len(indexed_files)} document(s), {chunk_count} chunks",
+        )
     return store, indexed_files, errors, chunk_count
+
+
+def format_source_attribution(response: RagResponse) -> tuple[str, list[str]]:
+    """Return `(summary_line, source_chip_labels)` for a RagResponse."""
+    if not response.from_documents:
+        return "Not found in any uploaded document", []
+
+    chips: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for src in response.sources:
+        key = (src.source_file, src.location)
+        if key in seen:
+            continue
+        seen.add(key)
+        chips.append(f"{src.source_file} ({src.location})")
+
+    if not chips:
+        return "Found in your uploaded documents", []
+    return f"Found in: {', '.join(chips)}", chips
+
+
+def format_source_chips_html(chips: list[str]) -> str:
+    """Render source attribution chips as safe, readable HTML pills."""
+    if not chips:
+        return ""
+    pills = "".join(
+        '<span style="display: inline-block; background-color: #ccfbf1; color: #115e59; '
+        "border: 1px solid #99f6e4; padding: 3px 10px; margin: 3px 6px 3px 0; "
+        'border-radius: 999px; font-size: 0.88rem; font-weight: 500;">'
+        f"{html.escape(chip)}</span>"
+        for chip in chips
+    )
+    return (
+        '<div style="margin: 6px 0 8px 0;">'
+        '<span style="font-weight: 600; color: #0f172a; margin-right: 6px;">Found in:</span>'
+        f"{pills}</div>"
+    )
 
 
 def build_source_previews(response: RagResponse) -> list[SourcePreviewItem]:
@@ -138,7 +218,7 @@ def highlight_evidence_html(chunk_text: str, evidence_sentences: list[str]) -> s
 
     formatted_body = escaped_text.replace("\n", "<br>")
     return (
-        '<div style="background-color: #f8f9fa; color: #1f2937; padding: 12px; '
-        'border-radius: 6px; border: 1px solid #e5e7eb; line-height: 1.55;">'
+        '<div style="background-color: #f8fafc; color: #0f172a; padding: 12px 14px; '
+        'border-radius: 8px; border: 1px solid #cbd5e1; line-height: 1.6; font-size: 0.96rem;">'
         f"{formatted_body}</div>"
     )

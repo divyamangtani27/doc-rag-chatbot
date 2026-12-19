@@ -545,12 +545,19 @@ class RagEngine:
         if not cleaned_question:
             raise ValueError("Please enter a non-empty question.")
 
+        if status_callback is not None:
+            status_callback("Searching your documents...")
         results = self.vector_store.search(cleaned_question, top_k=self.top_k)
         top_score = results[0].score if results else 0.0
+
+        if status_callback is not None:
+            status_callback("Checking relevance...")
         llm = self._get_llm()
 
         # Layer 1 (Math Gate): low similarity -> skip grounded call and use Gemini fallback.
         if results and top_score >= self.relevance_threshold:
+            if status_callback is not None:
+                status_callback("Asking Gemini...")
             grounded_raw = self._call_llm(
                 llm,
                 _build_grounded_prompt(cleaned_question, results),
@@ -558,6 +565,8 @@ class RagEngine:
             )
             found, answer, evidence = _parse_grounded_output(grounded_raw, results)
             if found:
+                if status_callback is not None:
+                    status_callback("Writing the answer...")
                 return RagResponse(
                     answer=answer,
                     from_documents=True,
@@ -569,11 +578,15 @@ class RagEngine:
                 )
 
         # Layer 1 failed OR Layer 2 abstained -> clean Gemini fallback (zero fake citations).
+        if status_callback is not None:
+            status_callback("Asking Gemini...")
         fallback_answer = self._call_llm(
             llm,
             _build_fallback_prompt(cleaned_question),
             status_callback,
         )
+        if status_callback is not None:
+            status_callback("Writing the answer...")
         return RagResponse(
             answer=fallback_answer,
             from_documents=False,

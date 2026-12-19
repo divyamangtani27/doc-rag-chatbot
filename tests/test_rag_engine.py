@@ -337,3 +337,19 @@ def test_gemini_client_timeout_and_total_wait_cap() -> None:
     assert len(models.calls) == 1
     assert "AIzaFakeSecretKey77777" not in str(exc_info.value)
     assert redact_secrets("failed for key=AIzaFakeSecretKey77777") == "failed for key=[REDACTED_KEY]"
+
+
+def test_rag_engine_emits_multistage_status_updates() -> None:
+    store = _build_test_store()
+    fake_llm = FakeGeminiClient(["Paris is the capital of France."])
+    engine = RagEngine(vector_store=store, llm_client=fake_llm, relevance_threshold=0.35)
+
+    stages: list[str] = []
+    engine.answer_question("What is the capital of France?", status_callback=stages.append)
+
+    assert stages == [
+        "Searching your documents...",
+        "Checking relevance...",
+        "Asking Gemini...",
+        "Writing the answer...",
+    ]

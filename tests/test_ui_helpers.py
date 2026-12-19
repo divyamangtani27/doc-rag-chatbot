@@ -17,9 +17,12 @@ from src.rag_engine import (
 )
 from src.ui_helpers import (
     build_source_previews,
+    format_source_attribution,
+    format_source_chips_html,
     has_env_api_key,
     highlight_evidence_html,
     index_uploaded_files,
+    is_summary_request,
     resolve_session_api_key,
     validate_upload_batch,
 )
@@ -138,3 +141,64 @@ def test_resolve_session_api_key_prefers_sidebar_then_env(
     monkeypatch.setenv("GEMINI_API_KEY", "env-key")
     assert has_env_api_key(dotenv_path=missing_env) is True
     assert resolve_session_api_key("", dotenv_path=missing_env) == "env-key"
+
+
+def test_is_summary_request_detects_summary_prompts() -> None:
+    assert is_summary_request("summarize this document") is True
+    assert is_summary_request("Give me a quick Summary please") is True
+    assert is_summary_request("What is a Martian sol?") is False
+
+
+def test_format_source_attribution_and_chips_html() -> None:
+    grounded = RagResponse(
+        answer="Mars is red.",
+        from_documents=True,
+        label=FROM_DOCS_LABEL,
+        sources=[
+            SourceCitation("mars.pdf", "Page 1", 0.85, "Mars is red."),
+            SourceCitation("mars.pdf", "Page 1", 0.80, "Duplicate location."),
+            SourceCitation("notes.docx", "Section 'Color'", 0.72, "Iron oxide."),
+        ],
+        evidence=[],
+        top_score=0.85,
+        retrieved_chunks=[],
+    )
+    line, chips = format_source_attribution(grounded)
+    assert chips == ["mars.pdf (Page 1)", "notes.docx (Section 'Color')"]
+    assert line == "Found in: mars.pdf (Page 1), notes.docx (Section 'Color')"
+    chips_html = format_source_chips_html(chips)
+    assert "mars.pdf (Page 1)" in chips_html
+
+    fallback = RagResponse(
+        answer="General answer.",
+        from_documents=False,
+        label=FALLBACK_LABEL,
+        sources=[],
+        evidence=[],
+        top_score=0.1,
+        retrieved_chunks=[],
+    )
+    fb_line, fb_chips = format_source_attribution(fallback)
+    assert fb_line == "Not found in any uploaded document"
+    assert fb_chips == []
+
+
+def test_index_uploaded_files_reports_progress_stages() -> None:
+    valid_docx = _make_docx_bytes("RAG uses Streamlit and FAISS.")
+    stages: list[tuple[float, str]] = []
+
+    store, indexed_files, errors, chunk_count = index_uploaded_files(
+        [("doc1.docx", valid_docx)],
+        embedder=FakeEmbedder(),
+        progress_callback=lambda pct, msg: stages.append((pct, msg)),
+    )
+
+    assert store is not None
+    assert indexed_files == ["doc1.docx"]
+    assert errors == []
+    assert chunk_count >= 1
+    assert any("Reading file 1 of 1" in msg for _, msg in stages)
+    assert any("Splitting into chunks" in msg for _, msg in stages)
+    assert any("Building search index" in msg for _, msg in stages)
+    assert stages[-1][0] == pytest.approx(1.0)
+    assert "Ready: 1 document(s)" in stages[-1][1]
