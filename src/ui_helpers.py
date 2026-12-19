@@ -217,6 +217,21 @@ def format_single_file_chip_html(filename: str) -> str:
     )
 
 
+def format_glued_page_warnings(units_by_file: dict[str, list[DocumentUnit]]) -> list[str]:
+    """Build visible UI warnings for any PDF pages that still have missing spaces."""
+    warnings: list[str] = []
+    for filename, units in units_by_file.items():
+        glued_locations = [unit.location for unit in units if unit.is_glued]
+        if not glued_locations:
+            continue
+        pages_list = ", ".join(glued_locations)
+        warnings.append(
+            f"Some pages of this PDF ({filename}) have missing spaces ({pages_list}). "
+            "Search and summaries may be weaker for those pages."
+        )
+    return warnings
+
+
 def format_source_attribution(response: RagResponse) -> tuple[str, list[str]]:
     """Return `(summary_line, source_chip_labels)` for a RagResponse."""
     if not response.from_documents:

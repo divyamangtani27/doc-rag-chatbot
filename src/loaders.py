@@ -14,7 +14,12 @@ from docx import Document as DocxDocument
 from pptx import Presentation
 from pypdf import PdfReader
 
-from src.config import SUPPORTED_EXTENSIONS
+from src.config import (
+    GLUED_AVG_TOKEN_LENGTH,
+    GLUED_LONG_TOKEN_LENGTH,
+    GLUED_MIN_LONG_TOKENS,
+    SUPPORTED_EXTENSIONS,
+)
 
 
 class DocumentLoadError(Exception):
@@ -37,15 +42,70 @@ class DocumentUnit:
     source_file: str
     location: str
     file_type: str
+    is_glued: bool = False
+
+
+def _content_tokens(text: str) -> list[str]:
+    """Return whitespace-separated tokens that contain letters or digits."""
+    return [tok for tok in text.split() if any(ch.isalnum() for ch in tok)]
+
+
+def _average_token_length(text: str) -> float:
+    tokens = _content_tokens(text)
+    if not tokens:
+        return float("inf")
+    return sum(len(tok) for tok in tokens) / len(tokens)
+
+
+def is_text_glued(
+    text: str,
+    avg_token_threshold: float = GLUED_AVG_TOKEN_LENGTH,
+    long_token_length: int = GLUED_LONG_TOKEN_LENGTH,
+    min_long_tokens: int = GLUED_MIN_LONG_TOKENS,
+) -> bool:
+    """Return True if extracted text appears to be missing spaces between words."""
+    tokens = _content_tokens(text)
+    if not tokens:
+        return False
+
+    avg_len = sum(len(tok) for tok in tokens) / len(tokens)
+    long_count = sum(1 for tok in tokens if len(tok) > long_token_length)
+    return avg_len > avg_token_threshold or long_count >= min_long_tokens
+
+
+def extract_pdf_page_with_fallback(page) -> tuple[str, bool]:
+    """Extract text from a PDF page, retrying with layout mode if words look glued.
+
+    Returns:
+        `(extracted_text, still_glued)`.
+    """
+    default_text = (page.extract_text() or "").strip()
+    if default_text and not is_text_glued(default_text):
+        return default_text, False
+
+    try:
+        layout_text = (page.extract_text(extraction_mode="layout") or "").strip()
+    except Exception:
+        layout_text = ""
+
+    if layout_text and not is_text_glued(layout_text):
+        return layout_text, False
+
+    candidates = [text for text in (default_text, layout_text) if text]
+    if not candidates:
+        return "", False
+
+    best_text = min(candidates, key=_average_token_length)
+    return best_text, is_text_glued(best_text)
 
 
 def _extract_pdf(file_bytes: bytes, filename: str) -> list[DocumentUnit]:
-    """Extract text page-by-page from a PDF file."""
+    """Extract text page-by-page from a PDF file with a spacing fallback."""
     reader = PdfReader(io.BytesIO(file_bytes))
     units: list[DocumentUnit] = []
 
     for page_num, page in enumerate(reader.pages, start=1):
-        text = (page.extract_text() or "").strip()
+        text, still_glued = extract_pdf_page_with_fallback(page)
         if text:
             units.append(
                 DocumentUnit(
@@ -53,6 +113,7 @@ def _extract_pdf(file_bytes: bytes, filename: str) -> list[DocumentUnit]:
                     source_file=filename,
                     location=f"Page {page_num}",
                     file_type="pdf",
+                    is_glued=still_glued,
                 )
             )
     return units

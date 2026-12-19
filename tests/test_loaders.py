@@ -8,11 +8,15 @@ import pytest
 
 from src.loaders import (
     DocumentLoadError,
+    DocumentUnit,
     EmptyFileError,
     UnsupportedFileError,
+    extract_pdf_page_with_fallback,
+    is_text_glued,
     load_document,
     load_multiple_documents,
 )
+from src.ui_helpers import format_glued_page_warnings
 
 
 def _make_minimal_pdf(text: str) -> bytes:
@@ -156,3 +160,87 @@ def test_load_multiple_documents_keeps_valid_and_reports_errors() -> None:
     assert len(units) == 2
     assert all(u.source_file == "slides.pptx" for u in units)
     assert len(errors) == 2
+
+
+class FakePdfPage:
+    """Minimal fake pypdf Page object recording extraction mode calls."""
+
+    def __init__(self, default_text: str, layout_text: str = "") -> None:
+        self.default_text = default_text
+        self.layout_text = layout_text
+        self.calls: list[str] = []
+
+    def extract_text(self, extraction_mode: str = "plain") -> str:
+        self.calls.append(extraction_mode)
+        if extraction_mode == "layout":
+            return self.layout_text
+        return self.default_text
+
+
+def test_is_text_glued_detects_missing_spaces() -> None:
+    assert is_text_glued("") is False
+    assert is_text_glued("Define tree, root, leaf node, degree, level, height and depth.") is False
+    assert is_text_glued("Definetree,root,leafnode,degree,level,heightanddepthwithaneatexample") is True
+    many_long = (
+        "ok word "
+        + "thisisaverylonggluedtoken1 "
+        + "anotherveryverylonggluedtoken2 "
+        + "thirdveryverylonggluedtoken3"
+    )
+    assert is_text_glued(many_long) is True
+
+
+def test_pdf_fallback_order_skips_layout_when_default_is_clean() -> None:
+    page = FakePdfPage(
+        default_text="Define tree, root, and leaf node with a neat example.",
+        layout_text="Should not be called",
+    )
+    text, still_glued = extract_pdf_page_with_fallback(page)
+
+    assert page.calls == ["plain"]
+    assert still_glued is False
+    assert "leaf node" in text
+
+
+def test_pdf_fallback_retries_layout_mode_when_default_is_glued() -> None:
+    page = FakePdfPage(
+        default_text="Definetree,root,leafnode,degree,level,heightanddepthwithaneatexample",
+        layout_text="Define tree, root, leaf node, degree, level, height and depth with a neat example.",
+    )
+    text, still_glued = extract_pdf_page_with_fallback(page)
+
+    assert page.calls == ["plain", "layout"]
+    assert still_glued is False
+    assert "Define tree, root, leaf node" in text
+
+
+def test_pdf_fallback_flags_page_when_both_modes_stay_glued() -> None:
+    page = FakePdfPage(
+        default_text="Definetree,root,leafnode,degree,level,heightanddepthwithaneatexample",
+        layout_text="Definetree,root,leafnode,degree,level, heightanddepthwithaneatexample",
+    )
+    text, still_glued = extract_pdf_page_with_fallback(page)
+
+    assert page.calls == ["plain", "layout"]
+    assert still_glued is True
+    # Chooses the layout output since it has a lower average token length.
+    assert "heightanddepthwithaneatexample" in text
+
+
+def test_format_glued_page_warnings_lists_affected_pages() -> None:
+    units_by_file = {
+        "ds_questions.pdf": [
+            DocumentUnit("glued", "ds_questions.pdf", "Page 1", "pdf", is_glued=True),
+            DocumentUnit("normal text", "ds_questions.pdf", "Page 2", "pdf", is_glued=False),
+            DocumentUnit("glued", "ds_questions.pdf", "Page 3", "pdf", is_glued=True),
+        ],
+        "clean.pptx": [
+            DocumentUnit("Slide text", "clean.pptx", "Slide 1", "pptx", is_glued=False),
+        ],
+    }
+
+    warnings = format_glued_page_warnings(units_by_file)
+    assert len(warnings) == 1
+    assert "Some pages of this PDF (ds_questions.pdf) have missing spaces" in warnings[0]
+    assert "Page 1, Page 3" in warnings[0]
+    assert "Search and summaries may be weaker for those pages." in warnings[0]

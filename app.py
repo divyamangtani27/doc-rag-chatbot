@@ -24,6 +24,7 @@ from src.ui_helpers import (
     SourcePreviewItem,
     build_source_previews,
     find_cached_entry_for_file,
+    format_glued_page_warnings,
     format_not_found_detail,
     format_single_file_chip_html,
     format_source_attribution,
@@ -336,6 +337,8 @@ def _render_chat_tab(sidebar_key: str, show_debug: bool) -> None:
             f"Ready: {len(st.session_state.indexed_files)} document(s), "
             f"{st.session_state.chunk_count} chunks"
         )
+        for warning in format_glued_page_warnings(st.session_state.units_by_file):
+            st.warning(warning)
     else:
         _render_empty_state()
 
@@ -391,6 +394,8 @@ def _render_summary_tab(sidebar_key: str) -> None:
 
     selected_file = st.selectbox("Document", options=list(units_by_file.keys()), key="summary_file")
     units = units_by_file[selected_file]
+    for warning in format_glued_page_warnings({selected_file: units}):
+        st.warning(warning)
     min_num, max_num, noun = get_document_bounds(units)
 
     col_scope, col_style = st.columns(2)
