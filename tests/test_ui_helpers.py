@@ -10,6 +10,7 @@ from src.chunker import TextChunk
 from src.rag_engine import (
     FALLBACK_LABEL,
     FROM_DOCS_LABEL,
+    SUMMARY_LABEL,
     EvidenceItem,
     MissingApiKeyError,
     RagResponse,
@@ -17,6 +18,7 @@ from src.rag_engine import (
 )
 from src.ui_helpers import (
     build_source_previews,
+    format_not_found_detail,
     format_source_attribution,
     format_source_chips_html,
     has_env_api_key,
@@ -145,8 +147,49 @@ def test_resolve_session_api_key_prefers_sidebar_then_env(
 
 def test_is_summary_request_detects_summary_prompts() -> None:
     assert is_summary_request("summarize this document") is True
-    assert is_summary_request("Give me a quick Summary please") is True
+    assert is_summary_request("Tell me the key takeaways from the PPT") is True
+    assert is_summary_request("What is this about?") is True
     assert is_summary_request("What is a Martian sol?") is False
+
+
+def test_format_not_found_detail_shows_closest_match_and_threshold() -> None:
+    low_score = RagResponse(
+        answer="General answer.",
+        from_documents=False,
+        label=FALLBACK_LABEL,
+        sources=[],
+        evidence=[],
+        top_score=0.21,
+        retrieved_chunks=[],
+        relevance_threshold=0.35,
+    )
+    msg = format_not_found_detail(low_score)
+    assert "Closest match 0.21, needed 0.35" in msg
+
+    abstained = RagResponse(
+        answer="General answer.",
+        from_documents=False,
+        label=FALLBACK_LABEL,
+        sources=[],
+        evidence=[],
+        top_score=0.44,
+        retrieved_chunks=[],
+        relevance_threshold=0.35,
+    )
+    assert "did not answer the question" in format_not_found_detail(abstained)
+
+
+def test_build_source_previews_empty_for_summary_response() -> None:
+    summary_response = RagResponse(
+        answer="Summary text.",
+        from_documents=True,
+        label=SUMMARY_LABEL,
+        sources=[SourceCitation("deck.pptx", "Slide 1", 1.0, "Slide 1 text.")],
+        evidence=[],
+        top_score=1.0,
+        retrieved_chunks=[],
+    )
+    assert build_source_previews(summary_response) == []
 
 
 def test_format_source_attribution_and_chips_html() -> None:

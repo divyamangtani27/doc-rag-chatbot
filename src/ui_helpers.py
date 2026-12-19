@@ -9,7 +9,13 @@ from typing import Callable
 from src.chunker import chunk_documents
 from src.config import MAX_FILES
 from src.loaders import DocumentLoadError, DocumentUnit, load_document
-from src.rag_engine import MissingApiKeyError, RagResponse, load_gemini_api_key
+from src.rag_engine import (
+    SUMMARY_LABEL,
+    MissingApiKeyError,
+    RagResponse,
+    is_summary_request,
+    load_gemini_api_key,
+)
 from src.vector_store import Embedder, VectorStore
 
 ProgressCallback = Callable[[float, str], None]
@@ -17,14 +23,10 @@ ProgressCallback = Callable[[float, str], None]
 EXAMPLE_QUESTIONS: tuple[str, ...] = (
     "What are the main takeaways in these documents?",
     "What specific numbers, dates, or methods are mentioned?",
-    "How is the main topic explained in the slides or notes?",
+    "Explain the key points covered in the slides or notes.",
 )
 
 NOT_FOUND_MESSAGE = "I couldn't find this in your uploaded documents."
-SUMMARY_REDIRECT_MESSAGE = (
-    "Document summaries are coming soon in the **Summary** tab! "
-    "For now, please ask a specific question about your uploaded documents."
-)
 
 
 @dataclass(frozen=True)
@@ -58,9 +60,18 @@ def resolve_session_api_key(
     return load_gemini_api_key(dotenv_path=dotenv_path)
 
 
-def is_summary_request(question: str) -> bool:
-    """Return True if the user asks to summarize the uploaded document(s)."""
-    return bool(re.search(r"\b(summarize|summarise|summary)\b", question, flags=re.IGNORECASE))
+def format_not_found_detail(response: RagResponse) -> str:
+    """Format the friendly 'not found' message including match score and threshold."""
+    if response.top_score < response.relevance_threshold:
+        return (
+            f"{NOT_FOUND_MESSAGE} "
+            f"(Closest match {response.top_score:.2f}, needed {response.relevance_threshold:.2f})"
+        )
+    return (
+        f"{NOT_FOUND_MESSAGE} "
+        f"(Closest match {response.top_score:.2f}, threshold {response.relevance_threshold:.2f} "
+        "— retrieved passages did not answer the question)"
+    )
 
 
 def validate_upload_batch(
@@ -168,7 +179,7 @@ def format_source_chips_html(chips: list[str]) -> str:
 
 def build_source_previews(response: RagResponse) -> list[SourcePreviewItem]:
     """Group verified evidence sentences by chunk for the temporary source preview."""
-    if not response.from_documents:
+    if not response.from_documents or response.label == SUMMARY_LABEL:
         return []
 
     evidence_by_chunk: dict[int, list[str]] = {}

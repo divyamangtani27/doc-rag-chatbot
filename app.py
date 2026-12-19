@@ -6,16 +6,14 @@ from src.config import MAX_FILES
 from src.rag_engine import GeminiClient, RagEngine, RagError, RagResponse, redact_secrets
 from src.ui_helpers import (
     EXAMPLE_QUESTIONS,
-    NOT_FOUND_MESSAGE,
-    SUMMARY_REDIRECT_MESSAGE,
     SourcePreviewItem,
     build_source_previews,
+    format_not_found_detail,
     format_source_attribution,
     format_source_chips_html,
     has_env_api_key,
     highlight_evidence_html,
     index_uploaded_files,
-    is_summary_request,
     resolve_session_api_key,
     validate_upload_batch,
 )
@@ -204,7 +202,7 @@ def _render_assistant_turn(
                         unsafe_allow_html=True,
                     )
     else:
-        st.warning(NOT_FOUND_MESSAGE)
+        st.warning(format_not_found_detail(response))
         st.caption("Not found in any uploaded document")
         st.info(response.label)
         st.markdown(response.answer)
@@ -255,16 +253,9 @@ def _handle_file_uploads(uploaded_files: list) -> bool:
 
 
 def _process_question(question: str, sidebar_key: str) -> None:
-    """Run RAG or show summary redirect, storing the result in session_state."""
+    """Run summary routing, grounded RAG, or Gemini fallback, storing in session_state."""
     st.session_state.latest_previews = []
     st.session_state.upload_errors = []
-
-    if is_summary_request(question):
-        st.session_state.chat_history.append(
-            {"question": question, "kind": "info", "message": SUMMARY_REDIRECT_MESSAGE}
-        )
-        st.rerun()
-        return
 
     if st.session_state.vector_store is None:
         st.error(f"No documents are indexed yet. Click the + in the box below to attach up to {MAX_FILES} files.")

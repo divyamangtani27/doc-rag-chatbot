@@ -12,6 +12,7 @@ from src.chunker import TextChunk
 from src.rag_engine import (
     FALLBACK_LABEL,
     FROM_DOCS_LABEL,
+    SUMMARY_LABEL,
     GeminiApiError,
     GeminiClient,
     MissingApiKeyError,
@@ -20,6 +21,7 @@ from src.rag_engine import (
     RequestTimeoutError,
     ServerError,
     _classify_api_error,
+    is_summary_request,
     load_gemini_api_key,
     redact_secrets,
 )
@@ -353,3 +355,80 @@ def test_rag_engine_emits_multistage_status_updates() -> None:
         "Asking Gemini...",
         "Writing the answer...",
     ]
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "Summarize this file",
+        "Give me a summary",
+        "Tell me the key takeaways from the PPT",
+        "What are the main points?",
+        "List the key points",
+        "Give an overview of the deck",
+        "What is the gist here?",
+        "What is this about?",
+        "What is the presentation about?",
+        "Explain the PPT please",
+        "Explain this PDF",
+        "Explain the document",
+    ],
+)
+def test_is_summary_request_matches_overview_phrases(prompt: str) -> None:
+    assert is_summary_request(prompt) is True
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "How long is a day on Mars?",
+        "What is the capital of France?",
+        "Explain how photosynthesis works",
+    ],
+)
+def test_is_summary_request_ignores_regular_questions(prompt: str) -> None:
+    assert is_summary_request(prompt) is False
+
+
+def test_summary_intent_uses_whole_document_path_capped_at_30() -> None:
+    # Build 35 slides with 2 chunks each (70 chunks total).
+    chunks = []
+    cid = 0
+    for slide in range(1, 36):
+        chunks.append(TextChunk(f"Slide {slide} intro point.", "deck.pptx", f"Slide {slide}", "pptx", cid))
+        cid += 1
+        chunks.append(TextChunk(f"Slide {slide} extra detail.", "deck.pptx", f"Slide {slide}", "pptx", cid))
+        cid += 1
+
+    store = VectorStore(embedder=FakeEmbedder())
+    store.build_index(chunks)
+
+    fake_llm = FakeGeminiClient(["- Key takeaway 1 from Slide 1\n- Key takeaway 2 from Slide 35"])
+    engine = RagEngine(vector_store=store, llm_client=fake_llm, relevance_threshold=0.35)
+
+    response = engine.answer_question("Tell me the key takeaways from the PPT")
+
+    assert response.from_documents is True
+    assert response.label == SUMMARY_LABEL
+    assert len(fake_llm.prompts) == 1
+    sent_prompt = fake_llm.prompts[0]
+    assert "Summarize ONLY from the document excerpts provided below" in sent_prompt
+    assert len(response.retrieved_chunks) == 30
+    assert len(response.sources) == 30
+    assert response.sources[0].location == "Slide 1"
+    assert response.sources[-1].location == "Slide 34"
+
+
+def test_fallback_prompt_tells_gemini_documents_were_uploaded() -> None:
+    store = _build_test_store()
+    fake_llm = FakeGeminiClient(["Paris is the capital of France."])
+    engine = RagEngine(vector_store=store, llm_client=fake_llm, relevance_threshold=0.35)
+
+    engine.answer_question("What is the capital of France?")
+
+    assert len(fake_llm.prompts) == 1
+    prompt_sent = fake_llm.prompts[0]
+    assert "HAS already uploaded document(s)" in prompt_sent
+    assert "architecture.pdf" in prompt_sent
+    assert "slides.pptx" in prompt_sent
+    assert "NEVER say the user forgot to attach or upload a file" in prompt_sent

@@ -24,6 +24,7 @@ from typing import Callable, Protocol
 
 from dotenv import load_dotenv
 
+from src.chunker import TextChunk
 from src.config import (
     GEMINI_FALLBACK_MODEL,
     GEMINI_MODEL_NAME,
@@ -37,7 +38,9 @@ from src.config import (
 from src.vector_store import SearchResult, VectorStore
 
 FROM_DOCS_LABEL = "From your documents"
+SUMMARY_LABEL = "From your documents (summary)"
 FALLBACK_LABEL = "Not found in your documents. This answer comes from Gemini."
+MAX_SUMMARY_CHUNKS = 30
 _PLACEHOLDER_KEY = "your_gemini_api_key_here"
 StatusCallback = Callable[[str], None]
 
@@ -112,6 +115,7 @@ class RagResponse:
     evidence: list[EvidenceItem]
     top_score: float
     retrieved_chunks: list[SearchResult]
+    relevance_threshold: float = RELEVANCE_THRESHOLD
 
 
 _DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
@@ -342,8 +346,87 @@ def _build_grounded_prompt(question: str, results: list[SearchResult]) -> str:
     )
 
 
-def _build_fallback_prompt(question: str) -> str:
-    """Build a clean general-knowledge prompt when documents do not cover the question."""
+_SUMMARY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(summarize|summarise|summary|key\s+takeaways?|main\s+takeaways?|"
+        r"takeaways?|main\s+points?|key\s+points?|overview|gist)\b",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bwhat\s+is\s+(?:this|it|the\s+(?:document|doc|file|pdf|ppt|pptx|"
+        r"presentation|deck|slides|word|docx))\s+about\b",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bexplain\s+(?:this|the)\s+(?:document|doc|file|pdf|ppt|pptx|"
+        r"presentation|deck|slides|word|docx)\b",
+        flags=re.IGNORECASE,
+    ),
+)
+
+
+def is_summary_request(question: str) -> bool:
+    """Return True if `question` asks for a summary, overview, or key takeaways."""
+    return any(pattern.search(question) for pattern in _SUMMARY_PATTERNS)
+
+
+def select_representative_chunks(
+    chunks: list[TextChunk],
+    max_chunks: int = MAX_SUMMARY_CHUNKS,
+) -> list[TextChunk]:
+    """Pick representative chunks spread across the uploaded document(s)."""
+    if not chunks or max_chunks <= 0:
+        return []
+
+    first_per_location: list[TextChunk] = []
+    seen_locations: set[tuple[str, str]] = set()
+    for chunk in chunks:
+        key = (chunk.source_file, chunk.location)
+        if key not in seen_locations:
+            seen_locations.add(key)
+            first_per_location.append(chunk)
+
+    pool = chunks if len(first_per_location) == 1 and len(chunks) > 1 else first_per_location
+    if len(pool) <= max_chunks:
+        return pool
+
+    # Downsample evenly from start to end so coverage spans the full document.
+    step = len(pool) / max_chunks
+    return [pool[int(i * step)] for i in range(max_chunks)]
+
+
+def _build_summary_prompt(question: str, chunks: list[TextChunk]) -> str:
+    """Build a strict whole-document summary prompt from representative excerpts."""
+    excerpt_blocks = [
+        f"[Excerpt {idx} | File: {chunk.source_file} | {chunk.location}]\n{chunk.text}"
+        for idx, chunk in enumerate(chunks, start=1)
+    ]
+    excerpts_text = "\n\n".join(excerpt_blocks)
+
+    return (
+        "You are a careful assistant summarizing the user's uploaded documents.\n"
+        "Rules:\n"
+        "1. Summarize ONLY from the document excerpts provided below. Do NOT invent or use outside facts.\n"
+        "2. Organize the summary clearly (for example with concise bullet points) and note the "
+        "relevant file names and page/slide/section references.\n\n"
+        f"Excerpts:\n{excerpts_text}\n\n"
+        f"Request: {question}"
+    )
+
+
+def _build_fallback_prompt(question: str, uploaded_files: list[str] | None = None) -> str:
+    """Build a general-knowledge prompt when uploaded documents do not answer the question."""
+    if uploaded_files:
+        files_list = ", ".join(uploaded_files)
+        return (
+            f"The user HAS already uploaded document(s) ({files_list}), and our search "
+            "did not find a relevant passage inside those files for this question.\n"
+            "Rules:\n"
+            "1. NEVER say the user forgot to attach or upload a file, and never ask them to upload it.\n"
+            "2. Answer the question clearly and concisely using general knowledge.\n\n"
+            f"Question: {question}"
+        )
+
     return (
         "Answer the user's question clearly and concisely.\n\n"
         f"Question: {question}"
@@ -540,10 +623,42 @@ class RagEngine:
         question: str,
         status_callback: StatusCallback | None = None,
     ) -> RagResponse:
-        """Answer `question` using uploaded docs when relevant, else Gemini fallback."""
+        """Answer `question` using summary routing, grounded RAG, or Gemini fallback."""
         cleaned_question = question.strip()
         if not cleaned_question:
             raise ValueError("Please enter a non-empty question.")
+
+        if not self.vector_store.chunks:
+            raise RuntimeError("Vector index has not been built yet.")
+
+        llm = self._get_llm()
+
+        # Whole-document summary/overview path bypasses similarity filtering.
+        if is_summary_request(cleaned_question):
+            if status_callback is not None:
+                status_callback("Searching your documents...")
+            rep_chunks = select_representative_chunks(self.vector_store.chunks)
+            if status_callback is not None:
+                status_callback("Checking relevance...")
+                status_callback("Asking Gemini...")
+            summary_answer = self._call_llm(
+                llm,
+                _build_summary_prompt(cleaned_question, rep_chunks),
+                status_callback,
+            )
+            if status_callback is not None:
+                status_callback("Writing the answer...")
+            rep_results = [SearchResult(chunk=c, score=1.0) for c in rep_chunks]
+            return RagResponse(
+                answer=summary_answer,
+                from_documents=True,
+                label=SUMMARY_LABEL,
+                sources=_build_sources(rep_results, evidence=[]),
+                evidence=[],
+                top_score=1.0,
+                retrieved_chunks=rep_results,
+                relevance_threshold=self.relevance_threshold,
+            )
 
         if status_callback is not None:
             status_callback("Searching your documents...")
@@ -552,7 +667,6 @@ class RagEngine:
 
         if status_callback is not None:
             status_callback("Checking relevance...")
-        llm = self._get_llm()
 
         # Layer 1 (Math Gate): low similarity -> skip grounded call and use Gemini fallback.
         if results and top_score >= self.relevance_threshold:
@@ -575,14 +689,16 @@ class RagEngine:
                     evidence=evidence,
                     top_score=top_score,
                     retrieved_chunks=results,
+                    relevance_threshold=self.relevance_threshold,
                 )
 
         # Layer 1 failed OR Layer 2 abstained -> clean Gemini fallback (zero fake citations).
         if status_callback is not None:
             status_callback("Asking Gemini...")
+        uploaded_files = list(dict.fromkeys(c.source_file for c in self.vector_store.chunks))
         fallback_answer = self._call_llm(
             llm,
-            _build_fallback_prompt(cleaned_question),
+            _build_fallback_prompt(cleaned_question, uploaded_files=uploaded_files),
             status_callback,
         )
         if status_callback is not None:
@@ -595,4 +711,5 @@ class RagEngine:
             evidence=[],
             top_score=top_score,
             retrieved_chunks=results,
+            relevance_threshold=self.relevance_threshold,
         )
