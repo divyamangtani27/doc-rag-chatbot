@@ -40,6 +40,17 @@ class SourcePreviewItem:
     evidence_sentences: list[str]
 
 
+@dataclass(frozen=True)
+class IndexedBundle:
+    """Complete indexing result including grouped units for summaries & mind maps."""
+
+    vector_store: VectorStore | None
+    indexed_files: list[str]
+    units_by_file: dict[str, list[DocumentUnit]]
+    errors: list[str]
+    chunk_count: int
+
+
 def has_env_api_key(dotenv_path: Path | str | None = None) -> bool:
     """Return True if a non-placeholder GEMINI_API_KEY exists in .env/environment."""
     try:
@@ -98,12 +109,20 @@ def validate_upload_batch(
     return pairs, None
 
 
-def index_uploaded_files(
+def group_units_by_file(units: list[DocumentUnit]) -> dict[str, list[DocumentUnit]]:
+    """Group extracted `DocumentUnit`s by source filename while preserving order."""
+    grouped: dict[str, list[DocumentUnit]] = {}
+    for unit in units:
+        grouped.setdefault(unit.source_file, []).append(unit)
+    return grouped
+
+
+def index_uploaded_bundle(
     file_pairs: list[tuple[str, bytes]],
     embedder: Embedder,
     progress_callback: ProgressCallback | None = None,
-) -> tuple[VectorStore | None, list[str], list[str], int]:
-    """Extract, chunk, and index uploaded files with optional progress updates."""
+) -> IndexedBundle:
+    """Extract, chunk, and index uploaded files, returning store + grouped units."""
     total = len(file_pairs)
     all_units: list[DocumentUnit] = []
     errors: list[str] = []
@@ -118,26 +137,84 @@ def index_uploaded_files(
             errors.append(str(exc))
 
     if not all_units:
-        return None, [], errors, 0
+        return IndexedBundle(None, [], {}, errors, 0)
 
     if progress_callback is not None:
         progress_callback(0.65, "Splitting into chunks...")
     chunks = chunk_documents(all_units)
     if not chunks:
-        return None, [], errors + ["No searchable text chunks were produced."], 0
+        return IndexedBundle(
+            None,
+            [],
+            {},
+            errors + ["No searchable text chunks were produced."],
+            0,
+        )
 
     if progress_callback is not None:
         progress_callback(0.85, "Building search index...")
     store = VectorStore(embedder=embedder)
     chunk_count = store.build_index(chunks)
-    indexed_files = list(dict.fromkeys(unit.source_file for unit in all_units))
+    units_by_file = group_units_by_file(all_units)
+    indexed_files = list(units_by_file.keys())
 
     if progress_callback is not None:
         progress_callback(
             1.0,
             f"Ready: {len(indexed_files)} document(s), {chunk_count} chunks",
         )
-    return store, indexed_files, errors, chunk_count
+    return IndexedBundle(store, indexed_files, units_by_file, errors, chunk_count)
+
+
+def index_uploaded_files(
+    file_pairs: list[tuple[str, bytes]],
+    embedder: Embedder,
+    progress_callback: ProgressCallback | None = None,
+) -> tuple[VectorStore | None, list[str], list[str], int]:
+    """Extract, chunk, and index uploaded files with optional progress updates."""
+    bundle = index_uploaded_bundle(
+        file_pairs,
+        embedder=embedder,
+        progress_callback=progress_callback,
+    )
+    return bundle.vector_store, bundle.indexed_files, bundle.errors, bundle.chunk_count
+
+
+SummaryCacheKey = tuple[str, str, int | None, int | None, str]
+
+
+def make_summary_cache_key(
+    source_file: str,
+    scope: str,
+    start_num: int | None,
+    end_num: int | None,
+    style: str,
+) -> SummaryCacheKey:
+    """Build a deterministic session-cache key for summaries and mind maps."""
+    if scope == "whole":
+        return (source_file, "whole", None, None, style)
+    return (source_file, "range", start_num, end_num, style)
+
+
+def find_cached_entry_for_file(cache: dict, source_file: str):
+    """Return `(key, value)` for `source_file` in `cache`, preferring whole-doc entries."""
+    matches = [(k, v) for k, v in cache.items() if isinstance(k, tuple) and k[0] == source_file]
+    if not matches:
+        return None
+    for key, val in matches:
+        if len(key) >= 2 and key[1] == "whole":
+            return key, val
+    return matches[-1]
+
+
+def format_single_file_chip_html(filename: str) -> str:
+    """Render one compact teal source chip for a summarized file."""
+    return (
+        '<span style="display: inline-block; background-color: #ccfbf1; color: #115e59; '
+        "border: 1px solid #99f6e4; padding: 3px 12px; margin: 4px 0 8px 0; "
+        'border-radius: 999px; font-size: 0.9rem; font-weight: 600;">'
+        f"{html.escape(filename)}</span>"
+    )
 
 
 def format_source_attribution(response: RagResponse) -> tuple[str, list[str]]:

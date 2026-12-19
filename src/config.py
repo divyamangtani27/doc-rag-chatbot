@@ -22,5 +22,15 @@ GEMINI_TIMEOUT_SECONDS: int = 40
 GEMINI_TOTAL_WAIT_SECONDS: int = 90
 GEMINI_THINKING_LEVEL: str = "LOW"
 
+# Map-reduce summarizer settings
+SUMMARY_BATCH_CHAR_LIMIT: int = 6000
+MAX_SUMMARY_MAP_CALLS: int = 8
+
+# Mind map tree caps
+MINDMAP_MAX_DEPTH: int = 3
+MINDMAP_MAX_BRANCHES: int = 6
+MINDMAP_MAX_NODES: int = 25
+MINDMAP_MAX_LABEL_WORDS: int = 8
+
 # Special token used by the grounded prompt to signal "answer not in docs"
 NOT_IN_DOCS_TOKEN: str = "NOT_IN_DOCS"

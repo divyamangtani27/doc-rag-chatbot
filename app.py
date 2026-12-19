@@ -1,19 +1,37 @@
 """Streamlit web interface for the Document RAG Chatbot."""
 
+from pathlib import Path
+
 import streamlit as st
 
 from src.config import MAX_FILES
+from src.mindmap import (
+    MINDMAP_LEGEND,
+    MindMapParseError,
+    generate_mindmap,
+    mindmap_to_dot,
+    mindmap_to_markdown,
+)
 from src.rag_engine import GeminiClient, RagEngine, RagError, RagResponse, redact_secrets
+from src.summarizer import (
+    SummaryRangeError,
+    SummaryResult,
+    get_document_bounds,
+    summarize_document,
+)
 from src.ui_helpers import (
     EXAMPLE_QUESTIONS,
     SourcePreviewItem,
     build_source_previews,
+    find_cached_entry_for_file,
     format_not_found_detail,
+    format_single_file_chip_html,
     format_source_attribution,
     format_source_chips_html,
     has_env_api_key,
     highlight_evidence_html,
-    index_uploaded_files,
+    index_uploaded_bundle,
+    make_summary_cache_key,
     resolve_session_api_key,
     validate_upload_batch,
 )
@@ -33,6 +51,20 @@ def _inject_styles() -> None:
         html, body, [class*="css"] {
             font-size: 16px;
             line-height: 1.6;
+        }
+        [data-testid="stMarkdownContainer"] h2 {
+            font-size: 1.45rem;
+            font-weight: 700;
+            color: #0f172a;
+            margin-top: 1.15rem;
+            margin-bottom: 0.45rem;
+        }
+        [data-testid="stMarkdownContainer"] h3 {
+            font-size: 1.16rem;
+            font-weight: 600;
+            color: #0f766e;
+            margin-top: 0.9rem;
+            margin-bottom: 0.35rem;
         }
         .step-pill {
             background-color: #f0fdfa;
@@ -66,11 +98,16 @@ def _init_session_state() -> None:
     defaults = {
         "vector_store": None,
         "indexed_files": [],
+        "units_by_file": {},
         "chunk_count": 0,
         "chat_history": [],
         "latest_previews": [],
         "upload_errors": [],
         "pending_question": None,
+        "summary_cache": {},
+        "mindmap_cache": {},
+        "active_summary_key": None,
+        "mindmap_error_for": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -80,11 +117,16 @@ def _init_session_state() -> None:
 def _clear_documents() -> None:
     st.session_state.vector_store = None
     st.session_state.indexed_files = []
+    st.session_state.units_by_file = {}
     st.session_state.chunk_count = 0
     st.session_state.chat_history = []
     st.session_state.latest_previews = []
     st.session_state.upload_errors = []
     st.session_state.pending_question = None
+    st.session_state.summary_cache = {}
+    st.session_state.mindmap_cache = {}
+    st.session_state.active_summary_key = None
+    st.session_state.mindmap_error_for = None
 
 
 def _render_header() -> None:
@@ -104,7 +146,7 @@ def _render_header() -> None:
     )
     col3.markdown(
         '<div class="step-pill"><div class="step-title">3. Ask</div>'
-        "Get answers with exact page/slide/section sources, or Gemini fallback.</div>",
+        "Get cited answers, structured summaries, or a visual mind map.</div>",
         unsafe_allow_html=True,
     )
 
@@ -178,10 +220,6 @@ def _render_assistant_turn(
     previews: list[SourcePreviewItem],
     show_debug: bool,
 ) -> None:
-    if entry.get("kind") == "info":
-        st.info(entry["message"])
-        return
-
     response: RagResponse = entry["response"]
     if response.from_documents:
         st.success(response.label)
@@ -233,22 +271,26 @@ def _handle_file_uploads(uploaded_files: list) -> bool:
         return False
 
     progress_bar = st.progress(0.0, text="Starting indexing...")
-    store, indexed, errors, chunk_count = index_uploaded_files(
+    bundle = index_uploaded_bundle(
         file_pairs,
         embedder=get_embedder(),
         progress_callback=lambda pct, msg: progress_bar.progress(pct, text=msg),
     )
     progress_bar.empty()
 
-    if errors:
-        st.session_state.upload_errors = errors
-    if store is None:
+    if bundle.errors:
+        st.session_state.upload_errors = bundle.errors
+    if bundle.vector_store is None:
         return False
 
-    st.session_state.vector_store = store
-    st.session_state.indexed_files = indexed
-    st.session_state.chunk_count = chunk_count
+    st.session_state.vector_store = bundle.vector_store
+    st.session_state.indexed_files = bundle.indexed_files
+    st.session_state.units_by_file = bundle.units_by_file
+    st.session_state.chunk_count = bundle.chunk_count
     st.session_state.latest_previews = []
+    st.session_state.summary_cache = {}
+    st.session_state.mindmap_cache = {}
+    st.session_state.active_summary_key = None
     return True
 
 
@@ -341,6 +383,180 @@ def _render_chat_tab(sidebar_key: str, show_debug: bool) -> None:
         _process_question(queued_question, sidebar_key)
 
 
+def _render_summary_tab(sidebar_key: str) -> None:
+    units_by_file: dict = st.session_state.units_by_file
+    if not units_by_file:
+        st.info("No documents indexed yet. Upload up to 3 files using the + button in the Chat tab first.")
+        return
+
+    selected_file = st.selectbox("Document", options=list(units_by_file.keys()), key="summary_file")
+    units = units_by_file[selected_file]
+    min_num, max_num, noun = get_document_bounds(units)
+
+    col_scope, col_style = st.columns(2)
+    scope_choice = col_scope.radio(
+        "Scope",
+        options=["Whole document", f"Specific {noun} range"],
+        horizontal=True,
+        key="summary_scope",
+    )
+    style = col_style.radio(
+        "Style",
+        options=["Short", "Detailed"],
+        horizontal=True,
+        format_func=lambda s: "Short (5–7 bullets)" if s == "Short" else "Detailed (by section)",
+        key="summary_style",
+    )
+
+    scope = "whole" if scope_choice == "Whole document" else "range"
+    start_num: int | None = None
+    end_num: int | None = None
+    if scope == "range":
+        c_start, c_end = st.columns(2)
+        start_num = int(
+            c_start.number_input(
+                f"Start {noun[:-1]} (available {min_num}–{max_num})",
+                min_value=1,
+                value=min_num,
+                step=1,
+                key="summary_start",
+            )
+        )
+        end_num = int(
+            c_end.number_input(
+                f"End {noun[:-1]} (available {min_num}–{max_num})",
+                min_value=1,
+                value=max_num,
+                step=1,
+                key="summary_end",
+            )
+        )
+
+    cache_key = make_summary_cache_key(selected_file, scope, start_num, end_num, style)
+    if st.button("Summarize", type="primary"):
+        if cache_key in st.session_state.summary_cache:
+            st.session_state.active_summary_key = cache_key
+        else:
+            with st.status("Preparing summary...", expanded=True) as status:
+                try:
+                    api_key = resolve_session_api_key(sidebar_key)
+                    client = GeminiClient(api_key=api_key)
+                    result = summarize_document(
+                        units,
+                        llm_client=client,
+                        scope=scope,
+                        start_num=start_num,
+                        end_num=end_num,
+                        style=style,
+                        status_callback=lambda msg: status.update(label=msg, state="running"),
+                    )
+                    st.session_state.summary_cache[cache_key] = result
+                    st.session_state.active_summary_key = cache_key
+                    status.update(label="Summary ready!", state="complete", expanded=False)
+                except (SummaryRangeError, RagError, ValueError) as exc:
+                    status.update(label="Could not create summary", state="error", expanded=False)
+                    st.error(redact_secrets(str(exc)))
+                except Exception:
+                    status.update(label="Could not create summary", state="error", expanded=False)
+                    st.error("An unexpected error occurred while summarizing. Please try again.")
+
+    result: SummaryResult | None = st.session_state.summary_cache.get(cache_key)
+    if result is not None:
+        st.caption(
+            f"Based on {result.covered_units_count} of {result.total_units_count} {result.unit_noun} "
+            f"({result.scope_label} · {result.style})"
+        )
+        if result.sampling_note:
+            st.info(result.sampling_note)
+
+        st.markdown(format_single_file_chip_html(result.source_file), unsafe_allow_html=True)
+        with st.expander(f"Covered {result.unit_noun} ({len(result.covered_locations)})", expanded=False):
+            st.write(", ".join(result.covered_locations))
+
+        st.markdown(result.markdown)
+
+
+def _render_mindmap_tab(sidebar_key: str) -> None:
+    units_by_file: dict = st.session_state.units_by_file
+    if not units_by_file:
+        st.info("No documents indexed yet. Upload up to 3 files using the + button in the Chat tab first.")
+        return
+
+    col_doc, col_layout = st.columns(2)
+    selected_file = col_doc.selectbox("Document", options=list(units_by_file.keys()), key="mindmap_file")
+    layout_choice = col_layout.radio(
+        "Layout",
+        options=["Mind map", "Flowchart"],
+        horizontal=True,
+        key="mindmap_layout",
+    )
+    layout_mode = "mindmap" if layout_choice == "Mind map" else "flowchart"
+
+    existing_summary = find_cached_entry_for_file(st.session_state.summary_cache, selected_file)
+    default_summary_key = make_summary_cache_key(selected_file, "whole", None, None, "Short")
+    target_key = existing_summary[0] if existing_summary else default_summary_key
+
+    clicked_create = st.button("Create", type="primary", key="mindmap_create")
+    clicked_retry = (
+        st.button("Retry", key="mindmap_retry")
+        if st.session_state.get("mindmap_error_for") == selected_file
+        else False
+    )
+
+    if clicked_create or clicked_retry:
+        if target_key not in st.session_state.mindmap_cache or clicked_retry:
+            with st.status("Creating mind map...", expanded=True) as status:
+                try:
+                    api_key = resolve_session_api_key(sidebar_key)
+                    client = GeminiClient(api_key=api_key)
+
+                    summary_result = st.session_state.summary_cache.get(target_key)
+                    if summary_result is None:
+                        summary_result = summarize_document(
+                            units_by_file[selected_file],
+                            llm_client=client,
+                            scope="whole",
+                            style="Short",
+                            status_callback=lambda msg: status.update(label=msg, state="running"),
+                        )
+                        st.session_state.summary_cache[target_key] = summary_result
+
+                    tree = generate_mindmap(
+                        summary_result.markdown,
+                        document_title=selected_file,
+                        llm_client=client,
+                        status_callback=lambda msg: status.update(label=msg, state="running"),
+                    )
+                    st.session_state.mindmap_cache[target_key] = tree
+                    st.session_state["mindmap_error_for"] = None
+                    status.update(label="Mind map ready!", state="complete", expanded=False)
+                except (MindMapParseError, SummaryRangeError, RagError, ValueError) as exc:
+                    st.session_state["mindmap_error_for"] = selected_file
+                    status.update(label="Could not create mind map", state="error", expanded=False)
+                    st.error(redact_secrets(str(exc)))
+                except Exception:
+                    st.session_state["mindmap_error_for"] = selected_file
+                    status.update(label="Could not create mind map", state="error", expanded=False)
+                    st.error("An unexpected error occurred while creating the mind map. Please retry.")
+
+    cached_mindmap = find_cached_entry_for_file(st.session_state.mindmap_cache, selected_file)
+    if cached_mindmap is not None:
+        _, tree = cached_mindmap
+        st.caption(MINDMAP_LEGEND)
+        st.graphviz_chart(mindmap_to_dot(tree, layout=layout_mode), width="stretch")
+
+        outline_md = mindmap_to_markdown(tree)
+        with st.expander("Text version (nested bullets)", expanded=False):
+            st.markdown(outline_md)
+
+        st.download_button(
+            "Download as Markdown",
+            data=outline_md,
+            file_name=f"{Path(selected_file).stem}_mindmap.md",
+            mime="text/markdown",
+        )
+
+
 def main() -> None:
     st.set_page_config(page_title="Document RAG Chatbot", page_icon="📚", layout="wide")
     _inject_styles()
@@ -353,9 +569,9 @@ def main() -> None:
     with tab_chat:
         _render_chat_tab(sidebar_key, show_debug)
     with tab_summary:
-        st.info("Coming soon in Milestone 5: page/slide range and full-document summaries.")
+        _render_summary_tab(sidebar_key)
     with tab_mindmap:
-        st.info("Coming soon in Milestone 5: interactive Graphviz mind maps of your documents.")
+        _render_mindmap_tab(sidebar_key)
 
 
 if __name__ == "__main__":

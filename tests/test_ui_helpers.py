@@ -18,13 +18,17 @@ from src.rag_engine import (
 )
 from src.ui_helpers import (
     build_source_previews,
+    find_cached_entry_for_file,
     format_not_found_detail,
+    format_single_file_chip_html,
     format_source_attribution,
     format_source_chips_html,
     has_env_api_key,
     highlight_evidence_html,
+    index_uploaded_bundle,
     index_uploaded_files,
     is_summary_request,
+    make_summary_cache_key,
     resolve_session_api_key,
     validate_upload_batch,
 )
@@ -245,3 +249,22 @@ def test_index_uploaded_files_reports_progress_stages() -> None:
     assert any("Building search index" in msg for _, msg in stages)
     assert stages[-1][0] == pytest.approx(1.0)
     assert "Ready: 1 document(s)" in stages[-1][1]
+
+
+def test_index_uploaded_bundle_and_cache_key_helpers() -> None:
+    docx_bytes = _make_docx_bytes("Summary and mind map content.")
+    bundle = index_uploaded_bundle([("notes.docx", docx_bytes)], embedder=FakeEmbedder())
+
+    assert bundle.vector_store is not None
+    assert "notes.docx" in bundle.units_by_file
+    assert len(bundle.units_by_file["notes.docx"]) == 1
+
+    whole_key = make_summary_cache_key("notes.docx", "whole", 1, 5, "Short")
+    range_key = make_summary_cache_key("notes.docx", "range", 1, 3, "Detailed")
+    assert whole_key == ("notes.docx", "whole", None, None, "Short")
+    assert range_key == ("notes.docx", "range", 1, 3, "Detailed")
+
+    cache = {range_key: "range_val", whole_key: "whole_val"}
+    found = find_cached_entry_for_file(cache, "notes.docx")
+    assert found == (whole_key, "whole_val")
+    assert "notes.docx" in format_single_file_chip_html("notes.docx")
