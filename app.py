@@ -21,19 +21,19 @@ from src.summarizer import (
 )
 from src.ui_helpers import (
     EXAMPLE_QUESTIONS,
-    SourcePreviewItem,
-    build_source_previews,
+    MAX_VISIBLE_CHIPS,
+    CitationItem,
+    build_citation_items,
     find_cached_entry_for_file,
     format_glued_page_warnings,
     format_not_found_detail,
     format_single_file_chip_html,
-    format_source_attribution,
-    format_source_chips_html,
     has_env_api_key,
     highlight_evidence_html,
     index_uploaded_bundle,
     make_summary_cache_key,
     resolve_session_api_key,
+    split_citation_chips,
     validate_upload_batch,
 )
 from src.vector_store import LocalEmbedder
@@ -215,31 +215,56 @@ def _render_retrieved_chunks(response: RagResponse) -> None:
             st.text(item.chunk.text)
 
 
+@st.dialog("Source citation")
+def _show_citation_dialog(citation: CitationItem, show_highlight: bool) -> None:
+    st.markdown(f"**{citation.source_file}** — {citation.location}")
+    st.caption(f"Similarity score: {citation.score:.2f}")
+    sentences = citation.evidence_sentences if show_highlight else []
+    st.markdown(
+        highlight_evidence_html(citation.chunk_text, sentences),
+        unsafe_allow_html=True,
+    )
+
+
+def _render_citation_chips(turn_idx: int, response: RagResponse, is_latest: bool) -> None:
+    citations = build_citation_items(response)
+    if not citations:
+        return
+
+    visible, overflow = split_citation_chips(citations, max_visible=MAX_VISIBLE_CHIPS)
+    st.caption("Sources (click a chip to view passage):")
+
+    cols = st.columns(len(visible) + (1 if overflow else 0))
+    for chip_idx, citation in enumerate(visible):
+        if cols[chip_idx].button(
+            citation.label,
+            key=f"cite_{turn_idx}_{chip_idx}",
+            use_container_width=True,
+        ):
+            _show_citation_dialog(citation, show_highlight=is_latest)
+
+    if overflow:
+        with cols[-1].popover(f"+{len(overflow)} more", use_container_width=True):
+            for offset, citation in enumerate(overflow, start=len(visible)):
+                if st.button(
+                    citation.label,
+                    key=f"cite_{turn_idx}_{offset}",
+                    use_container_width=True,
+                ):
+                    _show_citation_dialog(citation, show_highlight=is_latest)
+
+
 def _render_assistant_turn(
     idx: int,
     entry: dict,
-    previews: list[SourcePreviewItem],
+    is_latest: bool,
     show_debug: bool,
 ) -> None:
     response: RagResponse = entry["response"]
     if response.from_documents:
         st.success(response.label)
         st.markdown(response.answer)
-
-        summary_line, chips = format_source_attribution(response)
-        if chips:
-            st.markdown(format_source_chips_html(chips), unsafe_allow_html=True)
-        else:
-            st.caption(summary_line)
-
-        if previews:
-            with st.expander("Source preview (highlighted evidence)", expanded=True):
-                for preview in previews:
-                    st.caption(f"{preview.source_file} — {preview.location} (score: {preview.score:.2f})")
-                    st.markdown(
-                        highlight_evidence_html(preview.chunk_text, preview.evidence_sentences),
-                        unsafe_allow_html=True,
-                    )
+        _render_citation_chips(idx, response, is_latest=is_latest)
     else:
         st.warning(format_not_found_detail(response))
         st.caption("Not found in any uploaded document")
@@ -323,7 +348,7 @@ def _process_question(question: str, sidebar_key: str) -> None:
             st.error("An unexpected error occurred while answering your question. Please try again.")
             return
 
-    previews = build_source_previews(response)
+    previews = []
     st.session_state.chat_history.append(
         {"question": question, "kind": "rag", "response": response, "show_passages": False}
     )
@@ -358,8 +383,7 @@ def _render_chat_tab(sidebar_key: str, show_debug: bool) -> None:
             st.markdown(entry["question"])
         with st.chat_message("assistant"):
             is_latest = idx == len(history) - 1
-            previews = st.session_state.latest_previews if is_latest else []
-            _render_assistant_turn(idx, entry, previews=previews, show_debug=show_debug)
+            _render_assistant_turn(idx, entry, is_latest=is_latest, show_debug=show_debug)
 
     submission = st.chat_input(
         f"Ask a question or click + to attach up to {MAX_FILES} files (PDF, PPTX, DOCX)...",

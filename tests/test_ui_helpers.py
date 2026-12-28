@@ -17,6 +17,7 @@ from src.rag_engine import (
     SourceCitation,
 )
 from src.ui_helpers import (
+    build_citation_items,
     build_source_previews,
     find_cached_entry_for_file,
     format_not_found_detail,
@@ -30,6 +31,7 @@ from src.ui_helpers import (
     is_summary_request,
     make_summary_cache_key,
     resolve_session_api_key,
+    split_citation_chips,
     validate_upload_batch,
 )
 from src.vector_store import SearchResult
@@ -268,3 +270,65 @@ def test_index_uploaded_bundle_and_cache_key_helpers() -> None:
     found = find_cached_entry_for_file(cache, "notes.docx")
     assert found == (whole_key, "whole_val")
     assert "notes.docx" in format_single_file_chip_html("notes.docx")
+
+
+def test_build_citation_items_deduplicates_and_attaches_evidence() -> None:
+    chunk_a = TextChunk("Mars is red. Iron oxide causes it.", "mars.pdf", "Page 1", "pdf", 0)
+    chunk_b = TextChunk("Voyager launched in 1977.", "voyager.pptx", "Slide 1", "pptx", 1)
+    response = RagResponse(
+        answer="Mars is red and Voyager launched in 1977.",
+        from_documents=True,
+        label=FROM_DOCS_LABEL,
+        sources=[
+            SourceCitation("mars.pdf", "Page 1", 0.90, chunk_a.text),
+            SourceCitation("mars.pdf", "Page 1", 0.80, "Duplicate"),
+            SourceCitation("voyager.pptx", "Slide 1", 0.75, chunk_b.text),
+        ],
+        evidence=[
+            EvidenceItem("Mars is red.", "mars.pdf", "Page 1", 0),
+            EvidenceItem("Mars is red.", "mars.pdf", "Page 1", 0),
+        ],
+        top_score=0.90,
+        retrieved_chunks=[
+            SearchResult(chunk=chunk_a, score=0.90),
+            SearchResult(chunk=chunk_b, score=0.75),
+        ],
+    )
+
+    citations = build_citation_items(response)
+    assert [c.label for c in citations] == ["mars.pdf · Page 1", "voyager.pptx · Slide 1"]
+    assert citations[0].evidence_sentences == ["Mars is red."]
+    assert citations[0].chunk_text == chunk_a.text
+    assert citations[1].evidence_sentences == []
+
+    fallback = RagResponse(
+        answer="General.",
+        from_documents=False,
+        label=FALLBACK_LABEL,
+        sources=[],
+        evidence=[],
+        top_score=0.1,
+        retrieved_chunks=[],
+    )
+    assert build_citation_items(fallback) == []
+
+
+def test_split_citation_chips_caps_visible_at_five() -> None:
+    response = RagResponse(
+        answer="Summary.",
+        from_documents=True,
+        label=SUMMARY_LABEL,
+        sources=[
+            SourceCitation("deck.pptx", f"Slide {i}", 1.0, f"Slide {i} text.")
+            for i in range(1, 8)
+        ],
+        evidence=[],
+        top_score=1.0,
+        retrieved_chunks=[],
+    )
+    citations = build_citation_items(response)
+    visible, overflow = split_citation_chips(citations)
+
+    assert len(visible) == 5
+    assert len(overflow) == 2
+    assert overflow[0].location == "Slide 6"

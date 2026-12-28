@@ -29,10 +29,25 @@ EXAMPLE_QUESTIONS: tuple[str, ...] = (
 NOT_FOUND_MESSAGE = "I couldn't find this in your uploaded documents."
 
 
+MAX_VISIBLE_CHIPS = 5
+
+
 @dataclass(frozen=True)
 class SourcePreviewItem:
     """A source chunk paired with its matching evidence sentences for highlighting."""
 
+    source_file: str
+    location: str
+    score: float
+    chunk_text: str
+    evidence_sentences: list[str]
+
+
+@dataclass(frozen=True)
+class CitationItem:
+    """A compact clickable citation chip and its backing passage preview."""
+
+    label: str
     source_file: str
     location: str
     score: float
@@ -267,6 +282,56 @@ def format_source_chips_html(chips: list[str]) -> str:
         '<span style="font-weight: 600; color: #0f172a; margin-right: 6px;">Found in:</span>'
         f"{pills}</div>"
     )
+
+
+def build_citation_items(response: RagResponse) -> list[CitationItem]:
+    """Build compact, deduplicated clickable citations from a grounded RagResponse."""
+    if not response.from_documents:
+        return []
+
+    evidence_by_key: dict[tuple[str, str], list[str]] = {}
+    for item in response.evidence:
+        key = (item.source_file, item.location)
+        bucket = evidence_by_key.setdefault(key, [])
+        if item.sentence not in bucket:
+            bucket.append(item.sentence)
+
+    best_chunk_by_key: dict[tuple[str, str], tuple[str, float]] = {}
+    for result in response.retrieved_chunks:
+        key = (result.chunk.source_file, result.chunk.location)
+        prev = best_chunk_by_key.get(key)
+        if prev is None or result.score > prev[1]:
+            best_chunk_by_key[key] = (result.chunk.text, result.score)
+
+    citations: list[CitationItem] = []
+    seen: set[tuple[str, str]] = set()
+    for src in response.sources:
+        key = (src.source_file, src.location)
+        if key in seen:
+            continue
+        seen.add(key)
+        chunk_text, score = best_chunk_by_key.get(key, (src.snippet, src.score))
+        citations.append(
+            CitationItem(
+                label=f"{src.source_file} · {src.location}",
+                source_file=src.source_file,
+                location=src.location,
+                score=score,
+                chunk_text=chunk_text,
+                evidence_sentences=evidence_by_key.get(key, []),
+            )
+        )
+    return citations
+
+
+def split_citation_chips(
+    citations: list[CitationItem],
+    max_visible: int = MAX_VISIBLE_CHIPS,
+) -> tuple[list[CitationItem], list[CitationItem]]:
+    """Split citations into visible chips (up to `max_visible`) and overflow chips."""
+    if max_visible <= 0:
+        return [], list(citations)
+    return citations[:max_visible], citations[max_visible:]
 
 
 def build_source_previews(response: RagResponse) -> list[SourcePreviewItem]:
