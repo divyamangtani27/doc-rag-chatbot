@@ -99,7 +99,10 @@ Embeddings are created on your computer, but text from your documents is sent to
 
 
 ## 👩‍💻 About Me
+
 ### Divya Mangtani
-B.Tech — Artificial Intelligence and Machine Learning
-Symbiosis Institute of Technology, Pune · Batch 2025–29
-GitHub: divyamangtani27
+
+- 🎓 B.Tech in Artificial Intelligence and Machine Learning
+- 🏫 Symbiosis Institute of Technology, Pune (2025–29)
+- 🤖 Built this RAG chatbot to chat with PDF, PowerPoint and Word files
+- 🔗 GitHub: [divyamangtani27](https://github.com/divyamangtani27)
