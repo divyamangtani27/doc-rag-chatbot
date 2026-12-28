@@ -2,14 +2,25 @@
 
 Chat with your PDF, PowerPoint and Word files. Answers come with clickable source citations, so you can check where they came from.
 
+It uses **Retrieval-Augmented Generation (RAG)**: the app first finds the most relevant parts of your documents, then asks Gemini to answer using them.
+
+![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?logo=streamlit&logoColor=white)
+![FAISS](https://img.shields.io/badge/FAISS-Vector_Search-4f46e5)
+![Gemini](https://img.shields.io/badge/Google_Gemini-8E75B2?logo=googlegemini&logoColor=white)
+
 ## ✨ Features
 
 - **Ask questions** across up to 3 files (`.pdf`, `.pptx`, `.docx`)
 - **Clickable citations** that open the source passage, with supporting sentences highlighted for the latest answer
-- **Clear fallback**: answers not found in your documents are labelled as such
+- **Clear fallback**: if your documents don't have the answer, Gemini answers generally and the reply is labelled
 - **Document summaries** using map-reduce
 - **Mind maps** of your content
 - **PDF spacing check** that retries badly extracted pages and warns you if words are still stuck together
+
+## 🏗️ Architecture
+
+![Architecture](architecture.png)
 
 ## ⚙️ How it works
 
@@ -18,7 +29,7 @@ Chat with your PDF, PowerPoint and Word files. Answers come with clickable sourc
 3. Chunks are embedded locally with `all-MiniLM-L6-v2`
 4. FAISS finds the top 4 matches for your question
 5. A relevance gate (threshold 0.35) checks whether they are good enough
-6. Gemini writes the answer
+6. Gemini writes a grounded answer, or a labelled general one if the documents don't cover it
 
 ## 🛠️ Tech stack
 
@@ -51,10 +62,21 @@ Try it with the files in `sample_docs/`. The first run downloads the embedding m
 ## 📁 Project structure
 
 ```
-app.py          Streamlit UI
-src/            Loading, chunking, search, RAG, summaries, mind maps
-tests/          Automated tests
-sample_docs/    Example files
+doc-rag-chatbot/
+├── app.py              Streamlit UI
+├── src/
+│   ├── config.py       Settings
+│   ├── loaders.py      PDF, PPTX and DOCX text extraction
+│   ├── chunker.py      Text chunking
+│   ├── vector_store.py Embeddings and FAISS search
+│   ├── rag_engine.py   Retrieval, Gemini answers and fallback
+│   ├── summarizer.py   Map-reduce summaries
+│   ├── mindmap.py      Mind map generation
+│   └── ui_helpers.py   Citations and UI logic
+├── tests/              Automated tests
+├── sample_docs/        Example files
+├── architecture.png
+└── requirements.txt
 ```
 
 Settings such as chunk size and model names are in `src/config.py`.
@@ -68,3 +90,16 @@ Embeddings are created on your computer, but text from your documents is sent to
 - Scanned or image-only PDFs are not supported (no OCR)
 - Some PDFs may still extract with missing spaces
 - AI answers can be wrong, so check the cited source
+
+## 🚧 Future improvements
+
+- Streaming answers
+- UI polish and screenshots
+- Online deployment
+
+
+## 👩‍💻 About Me
+### Divya Mangtani
+B.Tech — Artificial Intelligence and Machine Learning
+Symbiosis Institute of Technology, Pune · Batch 2025–29
+GitHub: divyamangtani27
