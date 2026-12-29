@@ -2,6 +2,8 @@
 
 Chat with your PDF, PowerPoint and Word files. Answers come with clickable source citations, so you can check where they came from.
 
+🚀 **Live demo:** https://doc-pdf-pptx-rag-chatbot.streamlit.app/
+
 It uses **Retrieval-Augmented Generation (RAG)**: the app first finds the most relevant parts of your documents, then asks Gemini to answer using them.
 
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
